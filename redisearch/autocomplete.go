@@ -106,6 +106,10 @@ func (a *Autocompleter) Length() (len int64, err error) {
 // If fuzzy is set, we also complete for prefixes that are in 1 Levenshten distance from the
 // given prefix
 //
+// Suggestions are returned with their scores and without payloads, whatever
+// DefaultSuggestOptions has been set to. Use SuggestOpts() to choose the
+// returned fields.
+//
 // Deprecated: Please use SuggestOpts() instead
 func (a *Autocompleter) Suggest(prefix string, num int, fuzzy bool) (ret []Suggestion, err error) {
 	conn := a.pool.Get()
@@ -114,6 +118,10 @@ func (a *Autocompleter) Suggest(prefix string, num int, fuzzy bool) (ret []Sugge
 	seropts := DefaultSuggestOptions
 	seropts.Num = num
 	seropts.Fuzzy = fuzzy
+	// Ask for exactly the fields that are decoded below, so that the reply
+	// layout and the layout it is parsed as cannot disagree.
+	seropts.WithScores = true
+	seropts.WithPayloads = false
 	args, inc := a.Serialize(prefix, seropts)
 
 	vals, err := redis.Strings(conn.Do("FT.SUGGET", args...))
@@ -121,7 +129,7 @@ func (a *Autocompleter) Suggest(prefix string, num int, fuzzy bool) (ret []Sugge
 		return nil, err
 	}
 
-	ret = ProcessSugGetVals(vals, inc, true, false)
+	ret = ProcessSugGetVals(vals, inc, seropts.WithScores, seropts.WithPayloads)
 
 	return
 }
@@ -162,12 +170,30 @@ func (a *Autocompleter) Serialize(prefix string, opts SuggestOptions) (redis.Arg
 	return args, inc
 }
 
+// ProcessSugGetVals converts the flat reply of FT.SUGGET into suggestions.
+//
+// inc is the number of reply elements per suggestion, as returned by
+// Serialize for the options the reply was requested with. WithScores and
+// WithPayloads select the fields to decode: the score follows the term, and
+// the payload is the last element of the tuple. inc stays the stride even when
+// it is wider than the decoded fields, so a reply with more fields than are
+// asked for is still split correctly.
+//
+// Malformed input is skipped instead of panicking: a trailing tuple with fewer
+// than inc elements, a tuple too narrow to hold a requested field, and a score
+// that is not a number.
 func ProcessSugGetVals(vals []string, inc int, WithScores, WithPayloads bool) (ret []Suggestion) {
+	if inc < 1 {
+		return []Suggestion{}
+	}
 	ret = make([]Suggestion, 0, len(vals)/inc)
-	for i := 0; i < len(vals); i += inc {
+	for i := 0; i <= len(vals)-inc; i += inc {
 
 		suggestion := Suggestion{Term: vals[i]}
 		if WithScores {
+			if inc < 2 {
+				continue
+			}
 			score, err := strconv.ParseFloat(vals[i+1], 64)
 			if err != nil {
 				continue
@@ -175,6 +201,9 @@ func ProcessSugGetVals(vals []string, inc int, WithScores, WithPayloads bool) (r
 			suggestion.Score = score
 		}
 		if WithPayloads {
+			if inc < 2 {
+				continue
+			}
 			suggestion.Payload = vals[i+(inc-1)]
 		}
 		ret = append(ret, suggestion)
